@@ -21,6 +21,7 @@ import draccus
 from lerobot.configs.types import FeatureType, PolicyFeature
 from lerobot.robots import RobotConfig
 from lerobot.teleoperators.config import TeleoperatorConfig
+from lerobot.teleoperators.keyboard import configuration_keyboard  # noqa: F401
 from lerobot.utils.constants import (
     ACTION,
     LIBERO_KEY_EEF_MAT,
@@ -234,6 +235,10 @@ class HILSerlRobotEnvConfig(EnvConfig):
     processor: HILSerlProcessorConfig = field(default_factory=HILSerlProcessorConfig)
 
     name: str = "real_robot"
+
+    @property
+    def package_name(self) -> str:
+        return "gym_hil"
 
     @property
     def gym_kwargs(self) -> dict:

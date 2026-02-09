@@ -96,8 +96,31 @@ def save_checkpoint(
         scheduler (LRScheduler | None, optional): The scheduler to save the state from. Defaults to None.
         preprocessor: The preprocessor/pipeline to save. Defaults to None.
     """
+    # FIXED: Convert numpy arrays in dataset_stats to lists before saving to avoid JSON serialization errors
+    # This ensures that checkpoint saving doesn't fail with "Cannot encode object of type numpy.ndarray"
+    import numpy as np
+
+    def convert_numpy_to_list(obj):
+        """Recursively convert numpy arrays to lists in nested dicts."""
+        if isinstance(obj, np.ndarray):
+            return obj.tolist()
+        elif isinstance(obj, dict):
+            return {k: convert_numpy_to_list(v) for k, v in obj.items()}
+        elif isinstance(obj, list):
+            return [convert_numpy_to_list(item) for item in obj]
+        return obj
+
+    # Convert dataset_stats in both policy.config and cfg.policy BEFORE saving
+    # This prevents hanging during policy.save_pretrained() due to numpy serialization
+    if hasattr(policy, 'config') and hasattr(policy.config, 'dataset_stats') and policy.config.dataset_stats:
+        policy.config.dataset_stats = convert_numpy_to_list(policy.config.dataset_stats)
+
+    if hasattr(cfg, 'policy') and hasattr(cfg.policy, 'dataset_stats') and cfg.policy.dataset_stats:
+        cfg.policy.dataset_stats = convert_numpy_to_list(cfg.policy.dataset_stats)
+
     pretrained_dir = checkpoint_dir / PRETRAINED_MODEL_DIR
     policy.save_pretrained(pretrained_dir)
+
     cfg.save_pretrained(pretrained_dir)
     if preprocessor is not None:
         preprocessor.save_pretrained(pretrained_dir)

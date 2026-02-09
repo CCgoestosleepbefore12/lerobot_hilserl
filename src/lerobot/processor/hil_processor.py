@@ -117,7 +117,8 @@ class AddTeleopActionAsComplimentaryDataStep(ComplementaryDataProcessorStep):
             `teleop_action` key.
         """
         new_complementary_data = dict(complementary_data)
-        new_complementary_data[TELEOP_ACTION_KEY] = self.teleop_device.get_action()
+        teleop_action = self.teleop_device.get_action()
+        new_complementary_data[TELEOP_ACTION_KEY] = teleop_action
         return new_complementary_data
 
     def transform_features(
@@ -159,7 +160,12 @@ class AddTeleopEventsAsInfoStep(InfoProcessorStep):
         new_info = dict(info)
 
         teleop_events = self.teleop_device.get_teleop_events()
-        new_info.update(teleop_events)
+        # Convert Enum keys to strings to avoid pickling issues across processes
+        teleop_events_str = {
+            k.value if isinstance(k, TeleopEvents) else k: v 
+            for k, v in teleop_events.items()
+        }
+        new_info.update(teleop_events_str)
         return new_info
 
     def transform_features(
@@ -428,15 +434,16 @@ class InterventionActionProcessorStep(ProcessorStep):
         info = transition.get(TransitionKey.INFO, {})
         complementary_data = transition.get(TransitionKey.COMPLEMENTARY_DATA, {})
         teleop_action = complementary_data.get(TELEOP_ACTION_KEY, {})
-        is_intervention = info.get(TeleopEvents.IS_INTERVENTION, False)
-        terminate_episode = info.get(TeleopEvents.TERMINATE_EPISODE, False)
-        success = info.get(TeleopEvents.SUCCESS, False)
-        rerecord_episode = info.get(TeleopEvents.RERECORD_EPISODE, False)
+        is_intervention = info.get(TeleopEvents.IS_INTERVENTION.value, False)
+        terminate_episode = info.get(TeleopEvents.TERMINATE_EPISODE.value, False)
+        success = info.get(TeleopEvents.SUCCESS.value, False)
+        rerecord_episode = info.get(TeleopEvents.RERECORD_EPISODE.value, False)
 
         new_transition = transition.copy()
 
-        # Override action if intervention is active
-        if is_intervention and teleop_action is not None:
+        # Override action ONLY if intervention is active
+        # In online learning mode, we want to use policy actions when not intervening
+        if is_intervention and teleop_action is not None and teleop_action:
             if isinstance(teleop_action, dict):
                 # Convert teleop_action dict to tensor format
                 action_list = [
@@ -462,12 +469,13 @@ class InterventionActionProcessorStep(ProcessorStep):
 
         # Update info with intervention metadata
         info = new_transition.get(TransitionKey.INFO, {})
-        info[TeleopEvents.IS_INTERVENTION] = is_intervention
-        info[TeleopEvents.RERECORD_EPISODE] = rerecord_episode
-        info[TeleopEvents.SUCCESS] = success
+        info[TeleopEvents.IS_INTERVENTION.value] = is_intervention
+        info[TeleopEvents.RERECORD_EPISODE.value] = rerecord_episode
+        info[TeleopEvents.SUCCESS.value] = success
         new_transition[TransitionKey.INFO] = info
 
-        # Update complementary data with teleop action
+        # Update complementary data with the action that was actually executed
+        # This ensures the recorded action matches what was executed in the environment
         complementary_data = new_transition.get(TransitionKey.COMPLEMENTARY_DATA, {})
         complementary_data[TELEOP_ACTION_KEY] = new_transition.get(TransitionKey.ACTION)
         new_transition[TransitionKey.COMPLEMENTARY_DATA] = complementary_data

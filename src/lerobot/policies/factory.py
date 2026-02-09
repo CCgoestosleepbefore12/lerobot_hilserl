@@ -398,8 +398,8 @@ def make_policy(
         NotImplementedError: If attempting to use an unsupported policy-backend
                              combination (e.g., VQBeT with 'mps').
     """
-    if bool(ds_meta) == bool(env_cfg):
-        raise ValueError("Either one of a dataset metadata or a sim env must be provided.")
+    if ds_meta is None and env_cfg is None:
+        raise ValueError("At least one of dataset metadata or sim env must be provided.")
 
     # NOTE: Currently, if you try to run vqbet with mps backend, you'll get this error.
     # TODO(aliberts, rcadene): Implement a check_backend_compatibility in policies?
@@ -417,17 +417,25 @@ def make_policy(
     policy_cls = get_policy_class(cfg.type)
 
     kwargs = {}
+    # Prioritize dataset metadata for features and stats, but allow env_cfg as fallback
     if ds_meta is not None:
         features = dataset_to_policy_features(ds_meta.features)
-    else:
+        # Update config with dataset stats for proper normalization
+        if hasattr(ds_meta, 'stats') and ds_meta.stats:
+            cfg.dataset_stats = ds_meta.stats
+            logging.info(f"Using dataset stats for normalization: {list(ds_meta.stats.keys())}")
+    elif env_cfg is not None:
         if not cfg.pretrained_path:
             logging.warning(
                 "You are instantiating a policy from scratch and its features are parsed from an environment "
                 "rather than a dataset. Normalization modules inside the policy will have infinite values "
                 "by default without stats from a dataset."
             )
-        if env_cfg is None:
-            raise ValueError("env_cfg cannot be None when ds_meta is not provided")
+        features = env_to_policy_features(env_cfg)
+
+    # For online RL: if both ds_meta and env_cfg are provided, use env features but keep dataset stats
+    if ds_meta is not None and env_cfg is not None:
+        logging.info("Both dataset metadata and env config provided - using env features with dataset stats")
         features = env_to_policy_features(env_cfg)
 
     cfg.output_features = {key: ft for key, ft in features.items() if ft.type is FeatureType.ACTION}

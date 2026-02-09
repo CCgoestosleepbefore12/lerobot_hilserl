@@ -92,7 +92,13 @@ class TrainPipelineConfig(HubMixin):
 
             policy_dir = Path(config_path).parent
             if self.policy is not None:
-                self.policy.pretrained_path = policy_dir
+                # When resuming, the model is in checkpoints/last/pretrained_model
+                checkpoint_model_dir = policy_dir / "checkpoints" / "last" / "pretrained_model"
+                if checkpoint_model_dir.exists():
+                    self.policy.pretrained_path = checkpoint_model_dir
+                else:
+                    # Fallback to policy_dir for backwards compatibility
+                    self.policy.pretrained_path = policy_dir
             self.checkpoint_path = policy_dir.parent
 
         if self.policy is None:

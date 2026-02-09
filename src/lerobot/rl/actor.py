@@ -246,6 +246,16 @@ def act_with_policy(
     torch.backends.cudnn.benchmark = True
     torch.backends.cuda.matmul.allow_tf32 = True
 
+    # Load dataset metadata before initializing policy to get correct normalization stats
+    ds_meta = None
+    if cfg.dataset is not None and not cfg.resume:
+        logging.info("Loading dataset metadata for policy initialization")
+        from lerobot.datasets.lerobot_dataset import LeRobotDatasetMetadata
+        ds_meta = LeRobotDatasetMetadata(
+            cfg.dataset.repo_id, root=cfg.dataset.root, revision=cfg.dataset.revision
+        )
+        logging.info(f"Dataset stats loaded: {list(ds_meta.stats.keys())}")
+
     logging.info("make_policy")
 
     ### Instantiate the policy in both the actor and learner processes
@@ -254,6 +264,7 @@ def act_with_policy(
     policy: SACPolicy = make_policy(
         cfg=cfg.policy,
         env_cfg=cfg.env,
+        ds_meta=ds_meta,
     )
     policy = policy.eval()
     assert isinstance(policy, nn.Module)
@@ -314,6 +325,12 @@ def act_with_policy(
         # It is either the action from the teleop device or the action from the policy
         executed_action = new_transition[TransitionKey.COMPLEMENTARY_DATA]["teleop_action"]
 
+        # Ensure executed_action is a tensor with batch dimension for buffer compatibility
+        if not isinstance(executed_action, torch.Tensor):
+            executed_action = torch.tensor(executed_action, dtype=torch.float32)
+        if executed_action.dim() == 1:
+            executed_action = executed_action.unsqueeze(0)  # Add batch dim: [4] -> [1, 4]
+
         reward = new_transition[TransitionKey.REWARD]
         done = new_transition.get(TransitionKey.DONE, False)
         truncated = new_transition.get(TransitionKey.TRUNCATED, False)
@@ -323,7 +340,8 @@ def act_with_policy(
 
         # Check for intervention from transition info
         intervention_info = new_transition[TransitionKey.INFO]
-        if intervention_info.get(TeleopEvents.IS_INTERVENTION, False):
+        is_intervention = intervention_info.get(TeleopEvents.IS_INTERVENTION.value, False)
+        if is_intervention:
             episode_intervention = True
             episode_intervention_steps += 1
 
@@ -331,6 +349,7 @@ def act_with_policy(
             "discrete_penalty": torch.tensor(
                 [new_transition[TransitionKey.COMPLEMENTARY_DATA].get("discrete_penalty", 0.0)]
             ),
+            TeleopEvents.IS_INTERVENTION.value: is_intervention,
         }
         # Create transition for learner (convert to old format)
         list_transition_to_send_to_learner.append(

@@ -108,10 +108,16 @@ class KeyboardTeleop(Teleoperator):
     def _on_press(self, key):
         if hasattr(key, "char"):
             self.event_queue.put((key.char, True))
+        else:
+            # Also handle special keys (arrows, shift, ctrl, etc.)
+            self.event_queue.put((key, True))
 
     def _on_release(self, key):
         if hasattr(key, "char"):
             self.event_queue.put((key.char, False))
+        else:
+            # Also handle special keys (arrows, shift, ctrl, etc.)
+            self.event_queue.put((key, False))
         if key == keyboard.Key.esc:
             logging.info("ESC pressed, disconnecting.")
             self.disconnect()
@@ -165,6 +171,7 @@ class KeyboardEndEffectorTeleop(KeyboardTeleop):
         super().__init__(config)
         self.config = config
         self.misc_keys_queue = Queue()
+        self._last_had_movement_keys = False  # Track if movement keys were pressed in last get_action()
 
     @property
     def action_features(self) -> dict:
@@ -188,37 +195,56 @@ class KeyboardEndEffectorTeleop(KeyboardTeleop):
             )
 
         self._drain_pressed_keys()
+
+        # Check for movement keys before processing (for intervention detection)
+        movement_keys = [
+            keyboard.Key.up,
+            keyboard.Key.down,
+            keyboard.Key.left,
+            keyboard.Key.right,
+            keyboard.Key.shift,
+            keyboard.Key.shift_r,
+            keyboard.Key.ctrl_r,
+            keyboard.Key.ctrl_l,
+        ]
+        self._last_had_movement_keys = any(self.current_pressed.get(key, False) for key in movement_keys)
+
         delta_x = 0.0
         delta_y = 0.0
         delta_z = 0.0
         gripper_action = 1.0
 
         # Generate action based on current key states
+        # NOTE: Updated to match gym_hil KeyboardController mapping
+        # UP/DOWN control X axis, LEFT/RIGHT control Y axis
         for key, val in self.current_pressed.items():
             if key == keyboard.Key.up:
-                delta_y = -int(val)
+                delta_x = int(val)  # UP moves forward in X
             elif key == keyboard.Key.down:
-                delta_y = int(val)
+                delta_x = -int(val)  # DOWN moves backward in X
             elif key == keyboard.Key.left:
-                delta_x = int(val)
+                delta_y = int(val)  # LEFT moves left in Y
             elif key == keyboard.Key.right:
-                delta_x = -int(val)
+                delta_y = -int(val)  # RIGHT moves right in Y
             elif key == keyboard.Key.shift:
-                delta_z = -int(val)
+                delta_z = -int(val)  # Shift moves down in Z
             elif key == keyboard.Key.shift_r:
-                delta_z = int(val)
-            elif key == keyboard.Key.ctrl_r:
+                delta_z = int(val)  # Shift_R moves up in Z
+            elif key == keyboard.Key.ctrl_r and val:
                 # Gripper actions are expected to be between 0 (close), 1 (stay), 2 (open)
-                gripper_action = int(val) + 1
-            elif key == keyboard.Key.ctrl_l:
-                gripper_action = int(val) - 1
+                # Only update when key is pressed (val=True) to avoid invalid values
+                gripper_action = 2  # Open
+            elif key == keyboard.Key.ctrl_l and val:
+                gripper_action = 0  # Close
             elif val:
                 # If the key is pressed, add it to the misc_keys_queue
                 # this will record key presses that are not part of the delta_x, delta_y, delta_z
                 # this is useful for retrieving other events like interventions for RL, episode success, etc.
                 self.misc_keys_queue.put(key)
 
-        self.current_pressed.clear()
+        # Remove keys that were released (value is False)
+        # Keep keys that are still pressed (value is True)
+        self.current_pressed = {k: v for k, v in self.current_pressed.items() if v}
 
         action_dict = {
             "delta_x": delta_x,
@@ -257,18 +283,9 @@ class KeyboardEndEffectorTeleop(KeyboardTeleop):
                 TeleopEvents.RERECORD_EPISODE: False,
             }
 
-        # Check if any movement keys are currently pressed (indicates intervention)
-        movement_keys = [
-            keyboard.Key.up,
-            keyboard.Key.down,
-            keyboard.Key.left,
-            keyboard.Key.right,
-            keyboard.Key.shift,
-            keyboard.Key.shift_r,
-            keyboard.Key.ctrl_r,
-            keyboard.Key.ctrl_l,
-        ]
-        is_intervention = any(self.current_pressed.get(key, False) for key in movement_keys)
+        # Use the movement key state from the last get_action() call
+        # (current_pressed is cleared after get_action(), so we store the state)
+        is_intervention = self._last_had_movement_keys
 
         # Check for episode control commands from misc_keys_queue
         terminate_episode = False

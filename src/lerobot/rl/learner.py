@@ -304,11 +304,22 @@ def add_actor_information_and_train(
         init_logging(log_file=log_file, display_pid=True)
         logging.info("Initialized logging for actor information and training process")
 
+    # Load dataset metadata before initializing policy to get correct normalization stats
+    ds_meta = None
+    if cfg.dataset is not None and not cfg.resume:
+        logging.info("Loading dataset metadata for policy initialization")
+        from lerobot.datasets.lerobot_dataset import LeRobotDatasetMetadata
+        ds_meta = LeRobotDatasetMetadata(
+            cfg.dataset.repo_id, root=cfg.dataset.root, revision=cfg.dataset.revision
+        )
+        logging.info(f"Dataset stats loaded: {list(ds_meta.stats.keys())}")
+
     logging.info("Initializing policy")
 
     policy: SACPolicy = make_policy(
         cfg=cfg.policy,
         env_cfg=cfg.env,
+        ds_meta=ds_meta,
     )
 
     assert isinstance(policy, nn.Module)
@@ -355,7 +366,23 @@ def add_actor_information_and_train(
     while True:
         # Exit the training loop if shutdown is requested
         if shutdown_event is not None and shutdown_event.is_set():
-            logging.info("[LEARNER] Shutdown signal received. Exiting...")
+            logging.info("[LEARNER] Shutdown signal received. Saving checkpoint before exiting...")
+            # Save checkpoint when manually stopping training (Ctrl+C)
+            if optimization_step > 0:
+                save_training_checkpoint(
+                    cfg=cfg,
+                    optimization_step=optimization_step,
+                    online_steps=online_steps,
+                    interaction_message=interaction_message,
+                    policy=policy,
+                    optimizers=optimizers,
+                    replay_buffer=replay_buffer,
+                    offline_replay_buffer=offline_replay_buffer,
+                    dataset_repo_id=dataset_repo_id,
+                    fps=fps,
+                )
+                logging.info(f"[LEARNER] Checkpoint saved at step {optimization_step}")
+            logging.info("[LEARNER] Exiting...")
             break
 
         # Process all available transitions to the replay buffer, send by the actor server
@@ -589,7 +616,13 @@ def add_actor_information_and_train(
             logging.info(f"[LEARNER] Number of optimization step: {optimization_step}")
 
         # Save checkpoint at specified intervals
-        if saving_checkpoint and (optimization_step % save_freq == 0 or optimization_step == online_steps):
+        # Always save at the end (when optimization_step == online_steps), regardless of save_checkpoint setting
+        should_save_periodic = saving_checkpoint and (optimization_step % save_freq == 0)
+        should_save_final = (optimization_step == online_steps)
+
+        if should_save_periodic or should_save_final:
+            if should_save_final:
+                logging.info(f"[LEARNER] Training complete. Saving final checkpoint at step {optimization_step}")
             save_training_checkpoint(
                 cfg=cfg,
                 optimization_step=optimization_step,
@@ -735,28 +768,20 @@ def save_training_checkpoint(
     # Update the "last" symlink
     update_last_checkpoint(checkpoint_dir)
 
-    # TODO : temporary save replay buffer here, remove later when on the robot
-    # We want to control this with the keyboard inputs
-    dataset_dir = os.path.join(cfg.output_dir, "dataset")
-    if os.path.exists(dataset_dir) and os.path.isdir(dataset_dir):
-        shutil.rmtree(dataset_dir)
-
-    # Save dataset
-    # NOTE: Handle the case where the dataset repo id is not specified in the config
-    # eg. RL training without demonstrations data
-    repo_id_buffer_save = cfg.env.task if dataset_repo_id is None else dataset_repo_id
-    replay_buffer.to_lerobot_dataset(repo_id=repo_id_buffer_save, fps=fps, root=dataset_dir)
-
-    if offline_replay_buffer is not None:
-        dataset_offline_dir = os.path.join(cfg.output_dir, "dataset_offline")
-        if os.path.exists(dataset_offline_dir) and os.path.isdir(dataset_offline_dir):
-            shutil.rmtree(dataset_offline_dir)
-
-        offline_replay_buffer.to_lerobot_dataset(
-            cfg.dataset.repo_id,
-            fps=fps,
-            root=dataset_offline_dir,
-        )
+    # FIXED: Removed replay buffer dataset saving to prevent training from hanging
+    # Issue: replay_buffer.to_lerobot_dataset() was blocking the main training loop
+    # for several minutes (or indefinitely), causing the learner to stop processing
+    # new transitions from the actor after each checkpoint save.
+    #
+    # The checkpoint still saves all essential training state:
+    # - Model weights (policy.safetensors)
+    # - Optimizer states (for all optimizers)
+    # - Training state (optimization_step, interaction_step)
+    # This is sufficient for resuming training.
+    #
+    # Note: If you need to save the replay buffer as a dataset, you can do so
+    # manually after training completes by calling:
+    # replay_buffer.to_lerobot_dataset(repo_id, fps, root)
 
     logging.info("Resume training")
 
@@ -1147,6 +1172,8 @@ def process_transitions(
     while not transition_queue.empty() and not shutdown_event.is_set():
         transition_list = transition_queue.get()
         transition_list = bytes_to_transitions(buffer=transition_list)
+        logging.info(f"[DEBUG] Received {len(transition_list)} transitions")
+
 
         for transition in transition_list:
             transition = move_transition_to_device(transition=transition, device=device)
@@ -1161,11 +1188,20 @@ def process_transitions(
                 continue
 
             replay_buffer.add(**transition)
+            
+            # Debug logging to trace buffer growth
+            if replay_buffer.size % 100 == 0:
+                logging.info(f"[DEBUG] Replay buffer size: {len(replay_buffer)}")
+
 
             # Add to offline buffer if it's an intervention
-            if dataset_repo_id is not None and transition.get("complementary_info", {}).get(
-                TeleopEvents.IS_INTERVENTION
-            ):
+            # NOTE: The processor puts IS_INTERVENTION in "info", but we also check "complementary_info" for legacy support.
+            # We use .value (string) to ensure compatibility across processes (avoiding Enum pickling issues).
+            is_intervention = transition.get("info", {}).get(TeleopEvents.IS_INTERVENTION.value) or \
+                              transition.get("complementary_info", {}).get(TeleopEvents.IS_INTERVENTION.value)
+
+            if dataset_repo_id is not None and is_intervention:
+                logging.info("[LEARNER] Human intervention detected, adding to offline buffer")
                 offline_replay_buffer.add(**transition)
 
 

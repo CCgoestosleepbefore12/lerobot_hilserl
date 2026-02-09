@@ -309,12 +309,18 @@ def make_robot_env(cfg: HILSerlRobotEnvConfig) -> tuple[gym.Env, Any]:
     """
     # Check if this is a GymHIL simulation environment
     if cfg.name == "gym_hil":
-        assert cfg.robot is None and cfg.teleop is None, "GymHIL environment does not support robot or teleop"
+        assert cfg.robot is None, "GymHIL environment does not support robot"
         import gym_hil  # noqa: F401
 
         # Extract gripper settings with defaults
         use_gripper = cfg.processor.gripper.use_gripper if cfg.processor.gripper is not None else True
         gripper_penalty = cfg.processor.gripper.gripper_penalty if cfg.processor.gripper is not None else 0.0
+
+        # Calculate max_episode_steps from control_time_s and fps
+        max_episode_steps = None
+        if cfg.processor.reset is not None and cfg.processor.reset.control_time_s is not None:
+            max_episode_steps = int(cfg.processor.reset.control_time_s * cfg.fps)
+            print(f"Setting gym_hil max_episode_steps to {max_episode_steps} ({cfg.processor.reset.control_time_s}s at {cfg.fps} FPS)")
 
         env = gym.make(
             f"gym_hil/{cfg.task}",
@@ -322,9 +328,15 @@ def make_robot_env(cfg: HILSerlRobotEnvConfig) -> tuple[gym.Env, Any]:
             render_mode="human",
             use_gripper=use_gripper,
             gripper_penalty=gripper_penalty,
+            max_episode_steps=max_episode_steps,
         )
 
-        return env, None
+        teleop_device = None
+        if cfg.teleop is not None:
+            teleop_device = make_teleoperator_from_config(cfg.teleop)
+            teleop_device.connect()
+
+        return env, teleop_device
 
     # Real robot environment
     assert cfg.robot is not None, "Robot config must be provided for real robot environment"
@@ -372,10 +384,22 @@ def make_processors(
     )
 
     if cfg.name == "gym_hil":
-        action_pipeline_steps = [
-            InterventionActionProcessorStep(terminate_on_success=terminate_on_success),
-            Torch2NumpyActionProcessorStep(),
-        ]
+        use_gripper = cfg.processor.gripper.use_gripper if cfg.processor.gripper is not None else True
+
+        action_pipeline_steps = []
+        if teleop_device is not None:
+            action_pipeline_steps.append(AddTeleopActionAsComplimentaryDataStep(teleop_device))
+            action_pipeline_steps.append(AddTeleopEventsAsInfoStep(teleop_device))
+
+        action_pipeline_steps.extend(
+            [
+                InterventionActionProcessorStep(
+                    use_gripper=use_gripper,
+                    terminate_on_success=terminate_on_success
+                ),
+                Torch2NumpyActionProcessorStep(),
+            ]
+        )
 
         env_pipeline_steps = [
             Numpy2TorchActionProcessorStep(),
@@ -599,7 +623,17 @@ def control_loop(
 
     dataset = None
     if cfg.mode == "record":
-        action_features = teleop_device.action_features
+        # Get action features from teleop device or infer from environment
+        if teleop_device is not None:
+            action_features = teleop_device.action_features
+        else:
+            # For gym_hil environments, infer action features from action space
+            action_dim = env.action_space.shape[0]
+            action_features = {
+                "dtype": "float32",
+                "shape": (action_dim,),
+                "names": None,
+            }
         features = {
             ACTION: action_features,
             REWARD: {"dtype": "float32", "shape": (1,), "names": None},
@@ -641,6 +675,15 @@ def control_loop(
     episode_step = 0
     episode_start_time = time.perf_counter()
 
+    # Show recording status
+    if cfg.mode == "record":
+        print("\n" + "=" * 80)
+        print(f"🎬 RECORDING MODE")
+        print(f"📁 Dataset: {cfg.dataset.repo_id}")
+        print(f"🎯 Target: {cfg.dataset.num_episodes_to_record} episodes")
+        print(f"📊 Starting from episode 0")
+        print("=" * 80 + "\n")
+
     while episode_idx < cfg.dataset.num_episodes_to_record:
         step_start_time = time.perf_counter()
 
@@ -670,9 +713,23 @@ def control_loop(
             action_to_record = transition[TransitionKey.COMPLEMENTARY_DATA].get(
                 "teleop_action", transition[TransitionKey.ACTION]
             )
+
+            # Convert action to tensor format if it's a dict (raw teleop action)
+            if isinstance(action_to_record, dict):
+                action_list = [
+                    action_to_record.get("delta_x", 0.0),
+                    action_to_record.get("delta_y", 0.0),
+                    action_to_record.get("delta_z", 0.0),
+                ]
+                if use_gripper:
+                    action_list.append(action_to_record.get("gripper", 1.0))
+                action_tensor = torch.tensor(action_list, dtype=torch.float32)
+            else:
+                action_tensor = action_to_record.cpu() if isinstance(action_to_record, torch.Tensor) else action_to_record
+
             frame = {
                 **observations,
-                ACTION: action_to_record.cpu(),
+                ACTION: action_tensor,
                 REWARD: np.array([transition[TransitionKey.REWARD]], dtype=np.float32),
                 DONE: np.array([terminated or truncated], dtype=bool),
             }
@@ -701,6 +758,11 @@ def control_loop(
                     dataset.clear_episode_buffer()
                     episode_idx -= 1
                 else:
+                    # Use print to ensure visibility
+                    print("=" * 80)
+                    print(f"✅ SAVED EPISODE {episode_idx} | {episode_step} steps | {episode_time:.1f}s | reward={transition[TransitionKey.REWARD]:.2f}")
+                    print(f"📊 Progress: {episode_idx + 1}/{cfg.dataset.num_episodes_to_record} episodes")
+                    print("=" * 80)
                     logging.info(f"Saving episode {episode_idx}")
                     dataset.save_episode()
 
@@ -714,6 +776,14 @@ def control_loop(
 
         # Maintain fps timing
         precise_sleep(dt - (time.perf_counter() - step_start_time))
+
+    # Recording completed
+    if cfg.mode == "record":
+        print("\n" + "=" * 80)
+        print(f"🎉 RECORDING COMPLETED!")
+        print(f"✅ Total episodes recorded: {episode_idx}")
+        print(f"📁 Dataset saved to: {cfg.dataset.repo_id}")
+        print("=" * 80 + "\n")
 
     if dataset is not None and cfg.dataset.push_to_hub:
         logging.info("Pushing dataset to hub")

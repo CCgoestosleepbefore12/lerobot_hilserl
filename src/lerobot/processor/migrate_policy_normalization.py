@@ -57,7 +57,9 @@ import torch
 from huggingface_hub import HfApi, hf_hub_download
 from safetensors.torch import load_file as load_safetensors
 
+import draccus
 from lerobot.configs.types import FeatureType, NormalizationMode, PolicyFeature
+from lerobot.configs.policies import PreTrainedConfig
 from lerobot.policies.factory import get_policy_class, make_policy_config, make_pre_post_processors
 from lerobot.utils.constants import ACTION
 
@@ -573,22 +575,18 @@ def main():
             print(f"Removing '{field}' field from config")
             del cleaned_config[field]
 
-    # Convert input_features and output_features to PolicyFeature objects if they exist
-    if "input_features" in cleaned_config:
-        cleaned_config["input_features"] = convert_features_to_policy_features(
-            cleaned_config["input_features"]
-        )
-    if "output_features" in cleaned_config:
-        cleaned_config["output_features"] = convert_features_to_policy_features(
-            cleaned_config["output_features"]
-        )
 
-    # Add normalization mapping to config
-    cleaned_config["normalization_mapping"] = norm_map
 
-    # Create policy configuration using the factory
+    # Add normalization mapping to config (convert Enums to strings)
+    cleaned_config["normalization_mapping"] = {
+        k.value if hasattr(k, "value") else k: v.value if hasattr(v, "value") else v
+        for k, v in norm_map.items()
+    }
+
+    # Create policy configuration using draccus to handle nested dataclasses
     print(f"Creating {policy_type} policy configuration...")
-    policy_config = make_policy_config(policy_type, **cleaned_config)
+    config_cls = PreTrainedConfig.get_choice_class(policy_type)
+    policy_config = draccus.decode(config_cls, cleaned_config)
 
     # Create policy instance using the factory
     print(f"Instantiating {policy_type} policy...")
